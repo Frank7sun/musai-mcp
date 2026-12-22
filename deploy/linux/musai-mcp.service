@@ -1,0 +1,22 @@
+# systemd USER unit example. Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/musai-mcp
+#   cp deploy/linux/musai-mcp.service ~/.config/systemd/user/
+#   cp deploy/linux/musai-mcp.env.example ~/.config/musai-mcp/env
+#   chmod 600 ~/.config/musai-mcp/env   # then put a real token in it
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now musai-mcp
+# Adjust the ExecStart path to where you unpacked musai-mcp.
+[Unit]
+Description=Bakusai read-only remote MCP (127.0.0.1:8766)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/musai-mcp/env
+ExecStart=/usr/bin/python3 %h/musai-mcp/bin/bakusai_http_mcp.py --host 127.0.0.1 --port 8766
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
