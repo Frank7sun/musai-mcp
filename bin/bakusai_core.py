@@ -2,12 +2,15 @@
 """Bakusai (爆サイ.com) read-only core.
 
 Unofficial wrapper. Read-only: no posting, no login, no rating actions.
-Stdlib only. Build tag: MUSAI_MCP_BUILD=v1-20261223
+The on-disk thread cache can be browsed without any live fetch via
+list_cached_threads / get_cached_thread.
+Stdlib only. Build tag: MUSAI_MCP_BUILD=v1.1-20261223
 
 Rate limits: the site stops serving pages when read too fast
 (ERROR_CODE:thr_res:860 / thr_res:841, per the siki-site-bakusai README),
 so live fetches are spaced >=2.5s, cached, and any block stops the call.
 """
+import datetime
 import html as html_mod
 import json
 import os
@@ -18,7 +21,7 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-BUILD_TAG = "MUSAI_MCP_BUILD=v1-20261223"
+BUILD_TAG = "MUSAI_MCP_BUILD=v1.1-20261223"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 ALLOWED_HOSTS = {"bakusai.com", "www.bakusai.com"}
@@ -280,9 +283,13 @@ class ThreadCache:
     def __init__(self, cache_dir=None, ttl=300):
         self.dir = cache_dir if cache_dir is not None else os.environ.get(
             "MUSAI_CACHE_DIR") or None
+        self.dir = self.dir or None
         self.ttl = ttl
         if self.dir:
-            os.makedirs(self.dir, exist_ok=True)
+            try:
+                os.makedirs(self.dir, exist_ok=True)
+            except OSError:
+                pass  # cache is best-effort; never break startup/tools
 
     def _path(self, ids):
         return os.path.join(
@@ -300,10 +307,46 @@ class ThreadCache:
     def save(self, ids, data):
         if not self.dir:
             return
-        tmp = self._path(ids) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, self._path(ids))
+        try:
+            tmp = self._path(ids) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self._path(ids))
+        except OSError:
+            pass  # cache write failure must not break the tool
+
+    def entries(self):
+        """All cached threads as (ids, store, mtime); no live fetch.
+
+        ids come from the store when present (newer entries), else from
+        the filename thread-{ctgid}-{bid}-{tid}.json with acode=3.
+        Corrupt/unreadable files are skipped.
+        """
+        if not self.dir:
+            return []
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return []
+        out = []
+        for name in names:
+            m = re.fullmatch(r"thread-(\d+)-(\d+)-(\d+)\.json", name)
+            if not m:
+                continue
+            ids = {"acode": 3, "ctgid": int(m.group(1)),
+                   "bid": int(m.group(2)), "tid": int(m.group(3))}
+            store = self.load(ids)
+            if not isinstance(store, dict):
+                continue
+            if isinstance(store.get("ids"), dict):
+                ids = {**ids, **{k: int(v) for k, v in store["ids"].items()
+                                 if k in ("acode", "ctgid", "bid", "tid")}}
+            try:
+                mtime = os.path.getmtime(self._path(ids))
+            except OSError:
+                mtime = 0
+            out.append((ids, store, mtime))
+        return out
 
 
 # ---------- Client / tools ----------
@@ -337,7 +380,81 @@ class BakusaiClient:
         store = self.cache.load(ids) or {"posts": {}, "chunks": {}}
         store.setdefault("posts", {})
         store.setdefault("chunks", {})
+        store["ids"] = {k: ids[k] for k in ("acode", "ctgid", "bid", "tid")}
         return store
+
+    def _cached_meta(self, ids, store, mtime):
+        fetched = [c.get("fetched_at") or 0
+                   for c in (store.get("chunks") or {}).values()]
+        updated = max(fetched + [mtime or 0])
+        age = max(0.0, time.time() - updated) if updated else None
+        return {"id": f"thread-{ids['ctgid']}-{ids['bid']}-{ids['tid']}",
+                "acode": ids["acode"], "ctgid": ids["ctgid"],
+                "bid": ids["bid"], "tid": ids["tid"],
+                "title": store.get("title"), "url": thread_url(ids),
+                "total_res": store.get("total_res"),
+                "res_count": len(store.get("posts") or {}),
+                "updated_at": datetime.datetime.fromtimestamp(
+                    updated, datetime.timezone.utc).isoformat()
+                if updated else None,
+                "updated_at_epoch": updated or None,
+                "age_seconds": round(age, 1) if age is not None else None,
+                "stale": bool(age is not None and age > self.cache.ttl)}
+
+    def list_cached_threads(self, args):
+        """Browse the on-disk thread cache (metadata only, no live fetch)."""
+        limit = max(1, min(int(args.get("limit") or 50), 200))
+        metas = [self._cached_meta(ids, store, mtime)
+                 for ids, store, mtime in self.cache.entries()]
+        metas.sort(key=lambda m: m["updated_at_epoch"] or 0, reverse=True)
+        return {"cache_enabled": bool(self.cache.dir),
+                "count": min(len(metas), limit), "total": len(metas),
+                "threads": metas[:limit]}
+
+    def get_cached_thread(self, args):
+        """Cached posts for one thread (no live fetch, ever).
+
+        Address by id from list_cached_threads, or url / ctgid+bid+tid.
+        Default: latest 50 cached posts; latest/start_res/end_res as in
+        get_thread, capped at 200 posts.
+        """
+        if args.get("id"):
+            m = re.fullmatch(r"thread-(\d+)-(\d+)-(\d+)", str(args["id"]))
+            if not m:
+                raise ValueError(f"cached thread not found: {args['id']}")
+            ids = {"acode": 3, "ctgid": int(m.group(1)),
+                   "bid": int(m.group(2)), "tid": int(m.group(3))}
+        else:
+            ids = _ids(args, need_tid=True)
+        store = self.cache.load(ids)
+        if not isinstance(store, dict) or not store.get("posts"):
+            raise ValueError(
+                "thread is not in the disk cache; fetch it once with "
+                "get_thread or search_thread first")
+        if isinstance(store.get("ids"), dict):
+            ids = {**ids, **{k: int(v) for k, v in store["ids"].items()
+                             if k in ("acode", "ctgid", "bid", "tid")}}
+        try:
+            mtime = os.path.getmtime(self.cache._path(ids))
+        except (OSError, TypeError):
+            mtime = 0
+        posts = [store["posts"][k] for k in
+                 sorted(store["posts"], key=lambda k: int(k))]
+        if args.get("start_res") is not None or args.get("end_res") is not None:
+            start = int(args.get("start_res") or 1)
+            end = int(args.get("end_res") or start + MAX_POSTS - 1)
+            if end < start:
+                raise ValueError("end_res must be >= start_res")
+            selected = [p for p in posts if start <= p["res"] <= end]
+        else:
+            latest = max(1, min(int(args.get("latest") or 50), MAX_POSTS))
+            selected = posts[-latest:]
+            start = selected[0]["res"] if selected else None
+            end = selected[-1]["res"] if selected else None
+        selected = selected[:MAX_POSTS]
+        return {**self._cached_meta(ids, store, mtime),
+                "from_cache": True, "start_res": start, "end_res": end,
+                "count": len(selected), "posts": selected}
 
     def list_threads(self, args):
         ids = _ids(args)
@@ -495,6 +612,24 @@ TOOLS = [
          "keywords": {"type": "array", "items": {"type": "string"}},
          "max_pages": {"type": "integer"}, "context_res": {"type": "integer"},
          "max_matches": {"type": "integer"}}}},
+    {"name": "list_cached_threads",
+     "description": "List threads in the on-disk cache (metadata only: "
+                    "id/title/url/total_res/res_count/updated_at/age_seconds/"
+                    "stale), newest first. No live fetch.",
+     "inputSchema": {"type": "object", "properties": {
+         "limit": {"type": "integer",
+                   "description": "max entries, 1-200, default 50"}}}},
+    {"name": "get_cached_thread",
+     "description": "Get cached posts for one thread by id from "
+                    "list_cached_threads (or url / ctgid+bid+tid). "
+                    "latest (default 50) or start_res/end_res, max 200. "
+                    "No live fetch; errors if the thread was never cached.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "string"}, "url": {"type": "string"},
+         "acode": {"type": "integer"}, "ctgid": {"type": "integer"},
+         "bid": {"type": "integer"}, "tid": {"type": "integer"},
+         "start_res": {"type": "integer"}, "end_res": {"type": "integer"},
+         "latest": {"type": "integer"}}}},
 ]
 
 
@@ -510,4 +645,8 @@ def call_tool(client, name, args):
         return client.get_thread(args)
     if name == "search_thread":
         return client.search_thread(args)
+    if name == "list_cached_threads":
+        return client.list_cached_threads(args)
+    if name == "get_cached_thread":
+        return client.get_cached_thread(args)
     raise ValueError(f"unknown tool: {name}")

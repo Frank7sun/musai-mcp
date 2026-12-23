@@ -70,3 +70,59 @@ class TestTools(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestCachedThreads(unittest.TestCase):
+    """Disk-cache browsing must never fetch live."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="musai-cache-test-")
+        self.client = BakusaiClient(fetcher=FakeFetcher(),
+                                    cache=ThreadCache(cache_dir=self.dir))
+        call_tool(self.client, "get_thread", dict(IDS, start_res=1, end_res=2))
+        # From here on, any live fetch is a test failure.
+        def no_fetch(url):
+            raise AssertionError(f"live fetch during cache browse: {url}")
+        self.client.fetch = no_fetch
+
+    def test_list_cached_threads_metadata(self):
+        out = call_tool(self.client, "list_cached_threads", {})
+        self.assertTrue(out["cache_enabled"])
+        self.assertEqual(out["total"], 1)
+        meta = out["threads"][0]
+        self.assertEqual(meta["id"], "thread-103-5072-111")
+        self.assertEqual((meta["acode"], meta["ctgid"], meta["bid"],
+                          meta["tid"]), (3, 103, 5072, 111))
+        self.assertIn("SAMPLE", meta["title"])
+        self.assertTrue(meta["url"].endswith("tid=111/"))
+        self.assertEqual(meta["res_count"], 2)
+        self.assertEqual(meta["total_res"], 3)
+        self.assertIsNotNone(meta["updated_at"])
+        self.assertFalse(meta["stale"])
+        self.assertNotIn("posts", meta)
+
+    def test_get_cached_thread_by_id_and_range(self):
+        out = call_tool(self.client, "get_cached_thread",
+                        {"id": "thread-103-5072-111"})
+        self.assertTrue(out["from_cache"])
+        self.assertEqual([p["res"] for p in out["posts"]], [1, 2])
+        out = call_tool(self.client, "get_cached_thread",
+                        dict(IDS, start_res=2, end_res=2))
+        self.assertEqual([p["res"] for p in out["posts"]], [2])
+        out = call_tool(self.client, "get_cached_thread",
+                        {"id": "thread-103-5072-111", "latest": 1})
+        self.assertEqual([p["res"] for p in out["posts"]], [2])
+
+    def test_get_cached_thread_not_cached(self):
+        with self.assertRaises(ValueError):
+            call_tool(self.client, "get_cached_thread",
+                      {"id": "thread-103-5072-999"})
+        with self.assertRaises(ValueError):
+            call_tool(self.client, "get_cached_thread", {"id": "../etc/passwd"})
+
+    def test_cache_disabled(self):
+        client = BakusaiClient(fetcher=FakeFetcher(),
+                               cache=ThreadCache(cache_dir=""))
+        out = call_tool(client, "list_cached_threads", {})
+        self.assertFalse(out["cache_enabled"])
+        self.assertEqual(out["total"], 0)

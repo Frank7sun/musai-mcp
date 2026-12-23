@@ -35,7 +35,7 @@ class TestHttp(unittest.TestCase):
     def test_tools_list_and_call(self):
         s, b = self.req("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, TOKEN)
         self.assertEqual(s, 200)
-        self.assertEqual(len(json.loads(b)["result"]["tools"]), 5)
+        self.assertEqual(len(json.loads(b)["result"]["tools"]), 7)
         s, b = self.req("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "parse_bakusai_url",
                        "arguments": {"url": "https://bakusai.com/thr_tl/acode=3/ctgid=103/bid=5072/"}}}, TOKEN)

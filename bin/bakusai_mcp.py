@@ -21,7 +21,7 @@ def handle(client, msg):
             result = {"protocolVersion": requested if requested in SUPPORTED_PROTOCOLS
                       else SUPPORTED_PROTOCOLS[0],
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "musai-mcp", "version": "1.0.0"},
+                      "serverInfo": {"name": "musai-mcp", "version": "1.1.0"},
                       "instructions": f"Read-only unofficial Bakusai wrapper. {BUILD_TAG}"}
         elif method == "ping":
             result = {}
